@@ -1,0 +1,203 @@
+# databricks.yml — Databricks Asset Bundle (DAB) configuration
+#
+# Docs: https://docs.databricks.com/dev-tools/bundles/index.html
+#
+# Deploy:
+#   dev  → databricks bundle deploy --target dev
+#   prod → databricks bundle deploy --target prod
+#
+# Run:
+#   databricks bundle run rag_pipeline --target dev
+
+bundle:
+  name: databricks-rag-pipeline
+
+# ── Variables ────────────────────────────────────────────────────────────────
+# Override on the CLI:  --var="catalog=my_catalog"
+# Or set in target blocks below.
+
+variables:
+  catalog:
+    description: Unity Catalog catalog name (use hive_metastore on Community Edition)
+    default: hive_metastore
+
+  schema:
+    description: Schema / database name for RAG tables
+    default: rag
+
+  embedding_backend:
+    description: "Embedding backend: sentence-transformers | openai"
+    default: sentence-transformers
+
+  node_type:
+    description: Cluster node type ID
+    default: i3.xlarge
+
+  spark_version:
+    description: Databricks Runtime version
+    default: 15.4.x-cpu-ml-scala2.12   # ML runtime — includes sentence-transformers
+
+# ── Artifacts (notebook source is referenced directly; no wheel needed) ──────
+# If you add a Python package under src/, uncomment and adjust the block below.
+# artifacts:
+#   rag_whl:
+#     type: whl
+#     build: pip wheel src/ -w dist/
+
+# ── Resources ────────────────────────────────────────────────────────────────
+resources:
+  jobs:
+    rag_pipeline:
+      name: rag-pipeline-${bundle.target}
+      description: >
+        End-to-end RAG pipeline — ingest arXiv abstracts, embed with
+        sentence-transformers, and expose a semantic search interface.
+        Runs as a three-task Databricks Job wired 01 → 02 → 03.
+
+      # Shared job-level cluster (all tasks reuse it; saves spin-up time)
+      job_clusters:
+        - job_cluster_key: rag_cluster
+          new_cluster:
+            spark_version: ${var.spark_version}
+            node_type_id: ${var.node_type}
+            num_workers: 1
+            spark_env_vars:
+              TRANSFORMERS_CACHE: /dbfs/tmp/hf_cache
+            spark_conf:
+              spark.databricks.delta.preview.enabled: "true"
+
+      tasks:
+        # ── Task 1: Ingest & Chunk ──────────────────────────────────────────
+        - task_key: ingest
+          description: Fetch arXiv abstracts, chunk text, write to Delta
+          job_cluster_key: rag_cluster
+          notebook_task:
+            notebook_path: ./notebooks/01_ingest
+            source: WORKSPACE
+            base_parameters:
+              catalog:        ${var.catalog}
+              schema:         ${var.schema}
+              chunk_size:     "120"
+              chunk_overlap:  "20"
+              arxiv_query:    retrieval augmented generation LLM
+              max_results:    "80"
+              write_mode:     overwrite
+          libraries:
+            - pypi:
+                package: requests
+
+        # ── Task 2: Embed & Index ───────────────────────────────────────────
+        - task_key: embed
+          description: Generate embeddings from chunks, write vectors to Delta
+          depends_on:
+            - task_key: ingest
+          job_cluster_key: rag_cluster
+          notebook_task:
+            notebook_path: ./notebooks/02_embed
+            source: WORKSPACE
+            base_parameters:
+              catalog:            ${var.catalog}
+              schema:             ${var.schema}
+              embedding_backend:  ${var.embedding_backend}
+              st_model:           all-MiniLM-L6-v2
+              openai_model:       text-embedding-3-small
+              batch_size:         "64"
+              write_mode:         overwrite
+          libraries:
+            - pypi:
+                package: sentence-transformers
+            - pypi:
+                package: openai
+
+        # ── Task 3: Query & Retrieve ────────────────────────────────────────
+        - task_key: query
+          description: >
+            Run a smoke-test query to validate the pipeline end-to-end.
+            In production, replace the static query with a job parameter
+            or trigger this notebook from an API call / Lakehouse App.
+          depends_on:
+            - task_key: embed
+          job_cluster_key: rag_cluster
+          notebook_task:
+            notebook_path: ./notebooks/03_query
+            source: WORKSPACE
+            base_parameters:
+              catalog:            ${var.catalog}
+              schema:             ${var.schema}
+              query:              What is retrieval augmented generation?
+              top_k:             "5"
+              embedding_backend:  ${var.embedding_backend}
+              st_model:           all-MiniLM-L6-v2
+              use_llm:            "false"   # flip to true + set secret for LLM answers
+          libraries:
+            - pypi:
+                package: sentence-transformers
+            - pypi:
+                package: openai
+
+      # ── Schedule (prod only — see target override below) ──────────────────
+      # schedule:
+      #   quartz_cron_expression: "0 0 3 * * ?"   # 03:00 UTC daily
+      #   timezone_id: UTC
+      #   pause_status: UNPAUSED
+
+      # ── Notifications ─────────────────────────────────────────────────────
+      # email_notifications:
+      #   on_failure:
+      #     - oncall@example.com
+
+      # ── Tags for cost attribution ─────────────────────────────────────────
+      tags:
+        project: databricks-rag-pipeline
+        team:    ml-platform
+
+# ── Targets ──────────────────────────────────────────────────────────────────
+targets:
+
+  # ── dev ────────────────────────────────────────────────────────────────────
+  dev:
+    mode: development   # prefixes all resource names with [dev <username>]
+    default: true       # used when --target is omitted
+    workspace:
+      host: ${workspace.host}   # resolves from ~/.databrickscfg [DEFAULT] profile
+    variables:
+      catalog:    hive_metastore
+      schema:     rag_dev
+      node_type:  i3.xlarge
+    resources:
+      jobs:
+        rag_pipeline:
+          # Override max_results to keep dev runs fast
+          tasks:
+            - task_key: ingest
+              notebook_task:
+                base_parameters:
+                  max_results: "20"
+                  write_mode:  overwrite
+
+  # ── prod ───────────────────────────────────────────────────────────────────
+  prod:
+    mode: production
+    workspace:
+      host: ${workspace.host}
+    variables:
+      catalog:    main                      # Unity Catalog prod catalog
+      schema:     rag_prod
+      node_type:  i3.2xlarge               # more headroom for larger corpora
+    resources:
+      jobs:
+        rag_pipeline:
+          # Re-enable schedule and notifications in prod
+          schedule:
+            quartz_cron_expression: "0 0 3 * * ?"
+            timezone_id: UTC
+            pause_status: UNPAUSED
+          email_notifications:
+            on_failure:
+              - oncall@example.com
+          tasks:
+            - task_key: ingest
+              notebook_task:
+                base_parameters:
+                  max_results: "500"
+                  write_mode:  overwrite

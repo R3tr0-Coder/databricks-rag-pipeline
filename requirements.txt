@@ -1,0 +1,27 @@
+# ── Core dependencies ────────────────────────────────────────────────────────
+# Install locally for linting / IDE support.
+# On Databricks, these are installed via %pip in each notebook
+# (or via the `libraries` block in job_config.json / databricks.yml).
+
+# HTTP + data
+requests>=2.31.0
+
+# Embeddings (default backend — no API key required)
+sentence-transformers>=2.7.0
+torch>=2.1.0           # pulled in by sentence-transformers; listed for pinning
+
+# Embeddings (OpenAI backend — optional)
+openai>=1.30.0
+
+# Numerical
+numpy>=1.26.0
+scipy>=1.13.0           # used for cdist fallback in local testing
+
+# ── Dev / test dependencies ──────────────────────────────────────────────────
+# Not needed on the Databricks cluster; install locally with:
+#   pip install -r requirements.txt
+
+pytest>=8.0.0
+pytest-mock>=3.14.0
+black>=24.0.0
+ruff>=0.4.0

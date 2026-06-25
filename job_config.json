@@ -1,0 +1,154 @@
+{
+  "_comment": [
+    "Databricks Jobs API 2.1 — exportable job definition.",
+    "Import via: databricks jobs create --json @job_config.json",
+    "Or: curl -X POST $DATABRICKS_HOST/api/2.1/jobs/create \\",
+    "         -H 'Authorization: Bearer $DATABRICKS_TOKEN' \\",
+    "         -d @job_config.json",
+    "",
+    "Before importing, replace all <PLACEHOLDER> values with your environment's settings."
+  ],
+
+  "name": "rag-pipeline",
+  "description": "End-to-end RAG pipeline: ingest arXiv abstracts → embed with sentence-transformers → semantic search. Three-task Databricks Job (01_ingest → 02_embed → 03_query).",
+
+  "tags": {
+    "project": "databricks-rag-pipeline",
+    "team": "ml-platform"
+  },
+
+  "job_clusters": [
+    {
+      "job_cluster_key": "rag_cluster",
+      "new_cluster": {
+        "spark_version": "15.4.x-cpu-ml-scala2.12",
+        "node_type_id": "i3.xlarge",
+        "num_workers": 1,
+        "spark_env_vars": {
+          "TRANSFORMERS_CACHE": "/dbfs/tmp/hf_cache"
+        },
+        "spark_conf": {
+          "spark.databricks.delta.preview.enabled": "true"
+        },
+        "custom_tags": {
+          "project": "databricks-rag-pipeline"
+        }
+      }
+    }
+  ],
+
+  "tasks": [
+    {
+      "task_key": "ingest",
+      "description": "Fetch arXiv abstracts, chunk text, write to Delta table hive_metastore.rag.chunks",
+      "job_cluster_key": "rag_cluster",
+      "notebook_task": {
+        "notebook_path": "/Workspace/Repos/<YOUR_USERNAME>/databricks-rag-pipeline/notebooks/01_ingest",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog":       "hive_metastore",
+          "schema":        "rag",
+          "chunk_size":    "120",
+          "chunk_overlap": "20",
+          "arxiv_query":   "retrieval augmented generation LLM",
+          "max_results":   "80",
+          "write_mode":    "overwrite"
+        }
+      },
+      "libraries": [
+        { "pypi": { "package": "requests" } }
+      ],
+      "timeout_seconds": 1800,
+      "max_retries": 1,
+      "min_retry_interval_millis": 60000,
+      "retry_on_timeout": false
+    },
+
+    {
+      "task_key": "embed",
+      "description": "Generate sentence-transformer embeddings for each chunk, write to hive_metastore.rag.embeddings",
+      "depends_on": [
+        { "task_key": "ingest" }
+      ],
+      "job_cluster_key": "rag_cluster",
+      "notebook_task": {
+        "notebook_path": "/Workspace/Repos/<YOUR_USERNAME>/databricks-rag-pipeline/notebooks/02_embed",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog":           "hive_metastore",
+          "schema":            "rag",
+          "embedding_backend": "sentence-transformers",
+          "st_model":          "all-MiniLM-L6-v2",
+          "openai_model":      "text-embedding-3-small",
+          "batch_size":        "64",
+          "write_mode":        "overwrite"
+        }
+      },
+      "libraries": [
+        { "pypi": { "package": "sentence-transformers" } },
+        { "pypi": { "package": "openai" } }
+      ],
+      "timeout_seconds": 3600,
+      "max_retries": 1,
+      "min_retry_interval_millis": 60000,
+      "retry_on_timeout": false
+    },
+
+    {
+      "task_key": "query",
+      "description": "Smoke-test query to validate end-to-end pipeline. Returns top-5 chunks for a test question.",
+      "depends_on": [
+        { "task_key": "embed" }
+      ],
+      "job_cluster_key": "rag_cluster",
+      "notebook_task": {
+        "notebook_path": "/Workspace/Repos/<YOUR_USERNAME>/databricks-rag-pipeline/notebooks/03_query",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "catalog":           "hive_metastore",
+          "schema":            "rag",
+          "query":             "What is retrieval augmented generation?",
+          "top_k":             "5",
+          "embedding_backend": "sentence-transformers",
+          "st_model":          "all-MiniLM-L6-v2",
+          "use_llm":           "false"
+        }
+      },
+      "libraries": [
+        { "pypi": { "package": "sentence-transformers" } },
+        { "pypi": { "package": "openai" } }
+      ],
+      "timeout_seconds": 1800,
+      "max_retries": 0,
+      "retry_on_timeout": false
+    }
+  ],
+
+  "email_notifications": {
+    "on_failure": [],
+    "no_alert_for_skipped_runs": false
+  },
+
+  "webhook_notifications": {},
+
+  "timeout_seconds": 7200,
+
+  "max_concurrent_runs": 1,
+
+  "format": "MULTI_TASK",
+
+  "queue": {
+    "enabled": true
+  },
+
+  "parameters": [
+    {
+      "name": "query",
+      "default": "What is retrieval augmented generation?"
+    },
+    {
+      "name": "top_k",
+      "default": "5"
+    }
+  ]
+}
